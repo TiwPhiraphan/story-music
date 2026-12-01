@@ -1,0 +1,368 @@
+from __future__ import annotations
+
+import os
+import re
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from urllib.parse import urlparse, parse_qs
+
+import yt_dlp
+from flask import Flask, Response, jsonify, request, send_file, send_from_directory
+
+BASE_DIR = Path(__file__).resolve().parent
+DIST_DIR = BASE_DIR / "dist"
+CACHE_ROOT = BASE_DIR / ".cache"
+AUDIO_CACHE_DIR = CACHE_ROOT / "audio"
+THUMB_CACHE_DIR = CACHE_ROOT / "thumbs"
+
+AUDIO_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+THUMB_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+CACHE_MAX_AGE_SECONDS = int(os.environ.get("CACHE_MAX_AGE_SECONDS", "7200"))
+CACHE_MAX_BYTES = int(os.environ.get("CACHE_MAX_BYTES", str(300 * 1024 * 1024)))
+VIDEO_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{11}$")
+
+TAG_KEYWORDS = (
+    r"(official|mv|m/v|music\s*video|audio|lyrics|lyric|visualizer|"
+    r"4k|hd|live|sub|thaisub|prod|teaser|ver\.?|version|ost\.?)"
+)
+BRACKET_PATTERNS = [
+    re.compile(rf"\[[^\]]*{TAG_KEYWORDS}[^\]]*\]", re.IGNORECASE),
+    re.compile(rf"\([^)]*{TAG_KEYWORDS}[^)]*\)", re.IGNORECASE),
+    re.compile(rf"「[^」]*{TAG_KEYWORDS}[^」]*」", re.IGNORECASE),
+    re.compile(rf"『[^』]*{TAG_KEYWORDS}[^』]*』", re.IGNORECASE),
+    re.compile(r"【[^】]*】"),
+    re.compile(r"\s*\|\s*official.*$", re.IGNORECASE),
+]
+
+app = Flask(__name__, static_folder=None)
+
+_metadata_cache: dict[str, dict] = {}
+_metadata_lock = threading.Lock()
+_audio_locks_guard = threading.Lock()
+_audio_locks: dict[str, threading.Lock] = {}
+
+def get_audio_lock(video_id: str) -> threading.Lock:
+    with _audio_locks_guard:
+        lock = _audio_locks.get(video_id)
+        if lock is None:
+            lock = threading.Lock()
+            _audio_locks[video_id] = lock
+        return lock
+
+def get_cookies_file() -> str | None:
+    env_path = os.environ.get("YTDLP_COOKIES_PATH", "").strip()
+    if env_path:
+        candidate = Path(env_path)
+        if candidate.is_file():
+            return str(candidate)
+    default_cookies = BASE_DIR / "cookies.txt"
+    if default_cookies.is_file():
+        return str(default_cookies)
+    return None
+
+def extract_youtube_video_id(raw_url: str) -> str | None:
+    trimmed = raw_url.strip()
+    if not trimmed:
+        return None
+    if VIDEO_ID_RE.match(trimmed):
+        return trimmed
+    candidate = trimmed if trimmed.startswith(("http://", "https://")) else f"https://{trimmed}"
+    try:
+        parsed = urlparse(candidate)
+    except ValueError:
+        return None
+    host = (parsed.hostname or "").removeprefix("www.").lower()
+    if host == "youtu.be":
+        parts = [p for p in parsed.path.split("/") if p]
+        if parts and VIDEO_ID_RE.match(parts[0]):
+            return parts[0]
+        return None
+    if host in {"youtube.com", "m.youtube.com", "music.youtube.com", "youtube-nocookie.com"}:
+        v_vals = parse_qs(parsed.query).get("v", [])
+        if v_vals and VIDEO_ID_RE.match(v_vals[0]):
+            return v_vals[0]
+        parts = [p for p in parsed.path.split("/") if p]
+        if len(parts) >= 2 and parts[0] in {"shorts", "embed", "live", "v"}:
+            if VIDEO_ID_RE.match(parts[1]):
+                return parts[1]
+    return None
+
+def normalize_for_match(value: str) -> str:
+    return re.sub(r"[^a-z0-9\u0E00-\u0E7F]", "", value.lower())
+
+def clean_track_metadata(raw_title: str, uploader: str) -> tuple[str, str]:
+    clean_channel = re.sub(r"\s*-\s*Topic$", "", uploader, flags=re.IGNORECASE)
+    clean_channel = re.sub(r"\s*(Official|VEVO)$", "", clean_channel, flags=re.IGNORECASE).strip()
+    stripped = raw_title
+    for pattern in BRACKET_PATTERNS:
+        stripped = pattern.sub("", stripped)
+    stripped = re.sub(r"\s{2,}", " ", stripped).strip()
+    if not stripped:
+        stripped = raw_title.strip()
+    dash_parts = re.split(r"\s+[-–—]\s+", stripped)
+    if len(dash_parts) == 2 and dash_parts[0].strip() and dash_parts[1].strip():
+        left = dash_parts[0].strip()
+        right = dash_parts[1].strip()
+        norm_channel = normalize_for_match(clean_channel)
+        norm_left = normalize_for_match(left)
+        norm_right = normalize_for_match(right)
+        right_matches = len(norm_channel) >= 3 and (
+            norm_channel in norm_right or norm_right in norm_channel
+        )
+        left_matches = len(norm_channel) >= 3 and (
+            norm_channel in norm_left or norm_left in norm_channel
+        )
+        has_thai = bool(re.search(r"[\u0E00-\u0E7F]", stripped))
+        has_corner_tag = bool(re.search(r"[「」『』]", raw_title))
+        if right_matches and not left_matches:
+            return left, right
+        if left_matches and not right_matches:
+            return right, left
+        if has_thai or has_corner_tag:
+            return left, right
+        return right, left
+    return stripped, (clean_channel or "Unknown Artist")
+
+def cleanup_cache() -> None:
+    now = time.time()
+    for directory in (AUDIO_CACHE_DIR, THUMB_CACHE_DIR):
+        for entry in directory.iterdir():
+            if not entry.is_file():
+                continue
+            try:
+                if now - entry.stat().st_mtime > CACHE_MAX_AGE_SECONDS:
+                    entry.unlink(missing_ok=True)
+            except OSError:
+                pass
+    audio_files: list[tuple[float, int, Path]] = []
+    total_bytes = 0
+    for entry in AUDIO_CACHE_DIR.iterdir():
+        if not entry.is_file():
+            continue
+        try:
+            stat = entry.stat()
+            audio_files.append((stat.st_mtime, stat.st_size, entry))
+            total_bytes += stat.st_size
+        except OSError:
+            pass
+    if total_bytes > CACHE_MAX_BYTES:
+        audio_files.sort(key=lambda item: item[0])
+        for _, size, path in audio_files:
+            if total_bytes <= CACHE_MAX_BYTES:
+                break
+            try:
+                path.unlink(missing_ok=True)
+                total_bytes -= size
+            except OSError:
+                pass
+
+class _SilentYdlLogger:
+    def debug(self, msg: str) -> None:
+        pass
+    def info(self, msg: str) -> None:
+        pass
+    def warning(self, msg: str) -> None:
+        pass
+    def error(self, msg: str) -> None:
+        app.logger.error("yt-dlp: %s", msg)
+
+def build_ydl_base_opts() -> dict:
+    opts: dict = {
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+        "logger": _SilentYdlLogger(),
+        "noplaylist": True,
+    }
+    cookies_file = get_cookies_file()
+    if cookies_file:
+        opts["cookiefile"] = cookies_file
+    return opts
+
+def format_ytdlp_error(exc: Exception) -> str:
+    msg = str(exc)
+    lower = msg.lower()
+    if "sign in to confirm" in lower or "not a bot" in lower:
+        return "YouTube ตรวจพบบอตจาก IP โฮสต์ กรุณาวางไฟล์ cookies.txt ไว้ในโฟลเดอร์แอปบน DirectAdmin"
+    return msg or "ดึงข้อมูลจาก YouTube ไม่สำเร็จ"
+
+def fetch_youtube_info(video_id: str) -> dict:
+    with _metadata_lock:
+        cached = _metadata_cache.get(video_id)
+        if cached is not None:
+            return cached
+    watch_url = f"https://www.youtube.com/watch?v={video_id}"
+    opts = build_ydl_base_opts()
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info_dict = ydl.extract_info(watch_url, download=False)
+    if not info_dict:
+        raise RuntimeError("ไม่พบข้อมูลวิดีโอจาก YouTube")
+    raw_title = (info_dict.get("title") or "Untitled Track").strip()
+    channel_name = (
+        info_dict.get("artist")
+        or info_dict.get("channel")
+        or info_dict.get("uploader")
+        or ""
+    ).strip()
+    clean_title, artist = clean_track_metadata(raw_title, channel_name)
+    track_info = {
+        "videoId": video_id,
+        "rawTitle": raw_title,
+        "cleanTitle": (info_dict.get("track") or "").strip() or clean_title,
+        "artist": (info_dict.get("artist") or "").strip() or artist,
+        "duration": max(1, round(float(info_dict.get("duration") or 180))),
+        "thumbnailUrl": f"/api/thumbnail?videoId={video_id}",
+        "sourceUrl": watch_url,
+    }
+    with _metadata_lock:
+        _metadata_cache[video_id] = track_info
+    return track_info
+
+def find_cached_audio(video_id: str) -> Path | None:
+    for entry in AUDIO_CACHE_DIR.iterdir():
+        if (
+            entry.is_file()
+            and entry.name.startswith(f"{video_id}.")
+            and not entry.name.endswith((".part", ".ytdl"))
+        ):
+            return entry
+    return None
+
+def ensure_cached_audio(video_id: str) -> Path:
+    existing = find_cached_audio(video_id)
+    if existing:
+        try:
+            os.utime(existing, None)
+        except OSError:
+            pass
+        return existing
+    lock = get_audio_lock(video_id)
+    with lock:
+        existing = find_cached_audio(video_id)
+        if existing:
+            return existing
+        cleanup_cache()
+        watch_url = f"https://www.youtube.com/watch?v={video_id}"
+        opts = build_ydl_base_opts()
+        opts.update(
+            {
+                "format": "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio",
+                "outtmpl": str(AUDIO_CACHE_DIR / "%(id)s.%(ext)s"),
+            }
+        )
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                ydl.download([watch_url])
+        except Exception:
+            downloaded = find_cached_audio(video_id)
+            if downloaded:
+                return downloaded
+            raise
+        downloaded = find_cached_audio(video_id)
+        if not downloaded:
+            raise RuntimeError("ดาวน์โหลดเสียงสำเร็จแต่ไม่พบไฟล์แคช")
+        return downloaded
+
+def get_audio_mime_type(file_path: Path) -> str:
+    suffix = file_path.suffix.lower()
+    if suffix in {".m4a", ".mp4"}:
+        return "audio/mp4"
+    if suffix == ".webm":
+        return "audio/webm"
+    if suffix == ".opus":
+        return "audio/opus"
+    if suffix == ".mp3":
+        return "audio/mpeg"
+    return "application/octet-stream"
+
+def ensure_thumbnail(video_id: str) -> Path:
+    cached_path = THUMB_CACHE_DIR / f"{video_id}.jpg"
+    if cached_path.is_file():
+        return cached_path
+    for variant in ("maxresdefault.jpg", "sddefault.jpg", "hqdefault.jpg"):
+        thumb_url = f"https://i.ytimg.com/vi/{video_id}/{variant}"
+        req = urllib.request.Request(thumb_url, headers={"User-Agent": "Mozilla/5.0"})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                if resp.status != 200:
+                    continue
+                data = resp.read()
+                if len(data) > 2500:
+                    cached_path.write_bytes(data)
+                    return cached_path
+        except (urllib.error.URLError, TimeoutError):
+            continue
+    raise FileNotFoundError("ไม่พบภาพปกของคลิป YouTube นี้")
+
+@app.get("/api/health")
+def api_health():
+    return jsonify({"ok": True, "cookies": bool(get_cookies_file())})
+
+@app.get("/api/info")
+def api_info():
+    raw_url = request.args.get("url", "")
+    video_id = extract_youtube_video_id(raw_url)
+    if not video_id:
+        return jsonify({"error": "ลิงก์ YouTube ไม่ถูกต้อง กรุณาวางลิงก์ youtube.com หรือ youtu.be"}), 400
+    try:
+        return jsonify(fetch_youtube_info(video_id))
+    except Exception as exc:
+        return jsonify({"error": format_ytdlp_error(exc)}), 500
+
+@app.get("/api/thumbnail")
+def api_thumbnail():
+    video_id = request.args.get("videoId", "")
+    if not VIDEO_ID_RE.match(video_id):
+        return jsonify({"error": "Invalid videoId"}), 400
+    try:
+        thumb_path = ensure_thumbnail(video_id)
+        return send_file(thumb_path, mimetype="image/jpeg", max_age=86400)
+    except Exception as exc:
+        return jsonify({"error": str(exc)}), 404
+
+@app.get("/api/prepare")
+def api_prepare():
+    video_id = request.args.get("videoId", "")
+    if not VIDEO_ID_RE.match(video_id):
+        return jsonify({"error": "Invalid videoId"}), 400
+    try:
+        ensure_cached_audio(video_id)
+        return jsonify({"ready": True, "videoId": video_id})
+    except Exception as exc:
+        return jsonify({"error": format_ytdlp_error(exc)}), 500
+
+@app.get("/api/audio")
+def api_audio():
+    video_id = request.args.get("videoId", "")
+    if not VIDEO_ID_RE.match(video_id):
+        return jsonify({"error": "Invalid videoId"}), 400
+    try:
+        audio_path = ensure_cached_audio(video_id)
+        mime = get_audio_mime_type(audio_path)
+        response = send_file(audio_path, mimetype=mime, conditional=True, max_age=86400)
+        response.headers["Accept-Ranges"] = "bytes"
+        return response
+    except Exception as exc:
+        return jsonify({"error": format_ytdlp_error(exc)}), 500
+
+@app.get("/")
+@app.get("/<path:subpath>")
+def serve_frontend(subpath: str = ""):
+    if not DIST_DIR.is_dir():
+        return Response("dist/ directory not found. Run `bun run build` before deploying.", status=404)
+    if subpath:
+        candidate = (DIST_DIR / subpath).resolve()
+        if candidate.is_relative_to(DIST_DIR.resolve()) and candidate.is_file():
+            return send_from_directory(DIST_DIR, subpath)
+    index_file = DIST_DIR / "index.html"
+    if index_file.is_file():
+        return send_file(index_file, mimetype="text/html")
+    return Response("index.html not found in dist/", status=404)
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", "3001"))
+    app.run(host="0.0.0.0", port=port, debug=False)

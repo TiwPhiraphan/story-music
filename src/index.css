@@ -1,0 +1,91 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", "Noto Sans Thai", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-deck-bg: #0f1013;
+  --color-deck-surface: #17191e;
+  --color-deck-elevated: #20232a;
+  --color-deck-border: #2c303a;
+  --color-deck-ink: #f5f3ee;
+  --color-deck-muted: #9899a2;
+  --color-deck-accent: #e5955a;
+  --color-deck-accent-soft: #f0b07e;
+}
+
+@keyframes vinyl-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@layer base {
+  html,
+  body {
+    font-family: var(--font-sans);
+    overscroll-behavior-y: contain;
+  }
+}
+
+@keyframes marquee-scroll {
+  0%,
+  15% {
+    transform: translateX(0%);
+  }
+  85%,
+  100% {
+    transform: translateX(var(--marquee-shift, -40%));
+  }
+}
+
+.vinyl-grooves-black {
+  background:
+    radial-gradient(circle at center, transparent 0 28%, rgba(255, 255, 255, 0.08) 28.5%, transparent 29%),
+    repeating-radial-gradient(
+      circle at center,
+      #141518 0px,
+      #141518 2px,
+      #22242a 2.8px,
+      #121316 3.8px
+    );
+}
+
+.vinyl-grooves-smoke {
+  background:
+    radial-gradient(circle at center, transparent 0 28%, rgba(255, 255, 255, 0.16) 28.5%, transparent 29%),
+    repeating-radial-gradient(
+      circle at center,
+      rgba(38, 41, 48, 0.92) 0px,
+      rgba(38, 41, 48, 0.92) 2px,
+      rgba(74, 79, 92, 0.85) 2.8px,
+      rgba(30, 32, 38, 0.95) 3.8px
+    );
+}
+
+.vinyl-grooves-amber {
+  background:
+    radial-gradient(circle at center, transparent 0 28%, rgba(255, 235, 200, 0.2) 28.5%, transparent 29%),
+    repeating-radial-gradient(
+      circle at center,
+      #4b2912 0px,
+      #4b2912 2px,
+      #7c441c 2.8px,
+      #361c0b 3.8px
+    );
+}
+
+.vinyl-specular {
+  background: conic-gradient(
+    from 35deg,
+    transparent 0deg,
+    rgba(255, 255, 255, 0.18) 28deg,
+    transparent 62deg,
+    transparent 180deg,
+    rgba(255, 255, 255, 0.14) 210deg,
+    transparent 245deg
+  );
+}

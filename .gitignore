@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.build/
+.env
+.env.*
+.cache/
+__pycache__/
+*.pyc
+cookies.txt
+.DS_Store
+*.log
