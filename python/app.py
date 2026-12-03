@@ -45,6 +45,7 @@ _metadata_lock = threading.Lock()
 _audio_locks_guard = threading.Lock()
 _audio_locks: dict[str, threading.Lock] = {}
 
+
 def get_audio_lock(video_id: str) -> threading.Lock:
     with _audio_locks_guard:
         lock = _audio_locks.get(video_id)
@@ -52,6 +53,7 @@ def get_audio_lock(video_id: str) -> threading.Lock:
             lock = threading.Lock()
             _audio_locks[video_id] = lock
         return lock
+
 
 def get_cookies_file() -> str | None:
     env_path = os.environ.get("YTDLP_COOKIES_PATH", "").strip()
@@ -64,45 +66,57 @@ def get_cookies_file() -> str | None:
         return str(default_cookies)
     return None
 
+
 def extract_youtube_video_id(raw_url: str) -> str | None:
     trimmed = raw_url.strip()
     if not trimmed:
         return None
+
     if VIDEO_ID_RE.match(trimmed):
         return trimmed
+
     candidate = trimmed if trimmed.startswith(("http://", "https://")) else f"https://{trimmed}"
     try:
         parsed = urlparse(candidate)
     except ValueError:
         return None
+
     host = (parsed.hostname or "").removeprefix("www.").lower()
+
     if host == "youtu.be":
         parts = [p for p in parsed.path.split("/") if p]
         if parts and VIDEO_ID_RE.match(parts[0]):
             return parts[0]
         return None
+
     if host in {"youtube.com", "m.youtube.com", "music.youtube.com", "youtube-nocookie.com"}:
         v_vals = parse_qs(parsed.query).get("v", [])
         if v_vals and VIDEO_ID_RE.match(v_vals[0]):
             return v_vals[0]
+
         parts = [p for p in parsed.path.split("/") if p]
         if len(parts) >= 2 and parts[0] in {"shorts", "embed", "live", "v"}:
             if VIDEO_ID_RE.match(parts[1]):
                 return parts[1]
+
     return None
+
 
 def normalize_for_match(value: str) -> str:
     return re.sub(r"[^a-z0-9\u0E00-\u0E7F]", "", value.lower())
 
+
 def clean_track_metadata(raw_title: str, uploader: str) -> tuple[str, str]:
     clean_channel = re.sub(r"\s*-\s*Topic$", "", uploader, flags=re.IGNORECASE)
     clean_channel = re.sub(r"\s*(Official|VEVO)$", "", clean_channel, flags=re.IGNORECASE).strip()
+
     stripped = raw_title
     for pattern in BRACKET_PATTERNS:
         stripped = pattern.sub("", stripped)
     stripped = re.sub(r"\s{2,}", " ", stripped).strip()
     if not stripped:
         stripped = raw_title.strip()
+
     dash_parts = re.split(r"\s+[-–—]\s+", stripped)
     if len(dash_parts) == 2 and dash_parts[0].strip() and dash_parts[1].strip():
         left = dash_parts[0].strip()
@@ -110,14 +124,17 @@ def clean_track_metadata(raw_title: str, uploader: str) -> tuple[str, str]:
         norm_channel = normalize_for_match(clean_channel)
         norm_left = normalize_for_match(left)
         norm_right = normalize_for_match(right)
+
         right_matches = len(norm_channel) >= 3 and (
             norm_channel in norm_right or norm_right in norm_channel
         )
         left_matches = len(norm_channel) >= 3 and (
             norm_channel in norm_left or norm_left in norm_channel
         )
+
         has_thai = bool(re.search(r"[\u0E00-\u0E7F]", stripped))
         has_corner_tag = bool(re.search(r"[「」『』]", raw_title))
+
         if right_matches and not left_matches:
             return left, right
         if left_matches and not right_matches:
@@ -125,10 +142,13 @@ def clean_track_metadata(raw_title: str, uploader: str) -> tuple[str, str]:
         if has_thai or has_corner_tag:
             return left, right
         return right, left
+
     return stripped, (clean_channel or "Unknown Artist")
+
 
 def cleanup_cache() -> None:
     now = time.time()
+
     for directory in (AUDIO_CACHE_DIR, THUMB_CACHE_DIR):
         for entry in directory.iterdir():
             if not entry.is_file():
@@ -138,6 +158,7 @@ def cleanup_cache() -> None:
                     entry.unlink(missing_ok=True)
             except OSError:
                 pass
+
     audio_files: list[tuple[float, int, Path]] = []
     total_bytes = 0
     for entry in AUDIO_CACHE_DIR.iterdir():
@@ -149,6 +170,7 @@ def cleanup_cache() -> None:
             total_bytes += stat.st_size
         except OSError:
             pass
+
     if total_bytes > CACHE_MAX_BYTES:
         audio_files.sort(key=lambda item: item[0])
         for _, size, path in audio_files:
@@ -160,15 +182,23 @@ def cleanup_cache() -> None:
             except OSError:
                 pass
 
+
 class _SilentYdlLogger:
+    """ส่งข้อความของ yt-dlp ไปที่ logging แทนการเขียนลง stderr โดยตรง
+    (LiteSpeed LSAPI จะโยน OSError: LSAPI: File error ถ้าเขียน stderr ไม่ได้)"""
+
     def debug(self, msg: str) -> None:
         pass
+
     def info(self, msg: str) -> None:
         pass
+
     def warning(self, msg: str) -> None:
         pass
+
     def error(self, msg: str) -> None:
         app.logger.error("yt-dlp: %s", msg)
+
 
 def build_ydl_base_opts() -> dict:
     opts: dict = {
@@ -183,6 +213,7 @@ def build_ydl_base_opts() -> dict:
         opts["cookiefile"] = cookies_file
     return opts
 
+
 def format_ytdlp_error(exc: Exception) -> str:
     msg = str(exc)
     lower = msg.lower()
@@ -190,17 +221,22 @@ def format_ytdlp_error(exc: Exception) -> str:
         return "YouTube ตรวจพบบอตจาก IP โฮสต์ กรุณาวางไฟล์ cookies.txt ไว้ในโฟลเดอร์แอปบน DirectAdmin"
     return msg or "ดึงข้อมูลจาก YouTube ไม่สำเร็จ"
 
+
 def fetch_youtube_info(video_id: str) -> dict:
     with _metadata_lock:
         cached = _metadata_cache.get(video_id)
         if cached is not None:
             return cached
+
     watch_url = f"https://www.youtube.com/watch?v={video_id}"
     opts = build_ydl_base_opts()
+
     with yt_dlp.YoutubeDL(opts) as ydl:
         info_dict = ydl.extract_info(watch_url, download=False)
+
     if not info_dict:
         raise RuntimeError("ไม่พบข้อมูลวิดีโอจาก YouTube")
+
     raw_title = (info_dict.get("title") or "Untitled Track").strip()
     channel_name = (
         info_dict.get("artist")
@@ -209,6 +245,7 @@ def fetch_youtube_info(video_id: str) -> dict:
         or ""
     ).strip()
     clean_title, artist = clean_track_metadata(raw_title, channel_name)
+
     track_info = {
         "videoId": video_id,
         "rawTitle": raw_title,
@@ -218,9 +255,11 @@ def fetch_youtube_info(video_id: str) -> dict:
         "thumbnailUrl": f"/api/thumbnail?videoId={video_id}",
         "sourceUrl": watch_url,
     }
+
     with _metadata_lock:
         _metadata_cache[video_id] = track_info
     return track_info
+
 
 def find_cached_audio(video_id: str) -> Path | None:
     for entry in AUDIO_CACHE_DIR.iterdir():
@@ -232,6 +271,7 @@ def find_cached_audio(video_id: str) -> Path | None:
             return entry
     return None
 
+
 def ensure_cached_audio(video_id: str) -> Path:
     existing = find_cached_audio(video_id)
     if existing:
@@ -240,11 +280,13 @@ def ensure_cached_audio(video_id: str) -> Path:
         except OSError:
             pass
         return existing
+
     lock = get_audio_lock(video_id)
     with lock:
         existing = find_cached_audio(video_id)
         if existing:
             return existing
+
         cleanup_cache()
         watch_url = f"https://www.youtube.com/watch?v={video_id}"
         opts = build_ydl_base_opts()
@@ -254,18 +296,22 @@ def ensure_cached_audio(video_id: str) -> Path:
                 "outtmpl": str(AUDIO_CACHE_DIR / "%(id)s.%(ext)s"),
             }
         )
+
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 ydl.download([watch_url])
         except Exception:
+            # ถ้าไฟล์ดาวน์โหลดครบแล้วแต่ error ตอนเขียน log ให้ใช้ไฟล์นั้นต่อได้เลย
             downloaded = find_cached_audio(video_id)
             if downloaded:
                 return downloaded
             raise
+
         downloaded = find_cached_audio(video_id)
         if not downloaded:
             raise RuntimeError("ดาวน์โหลดเสียงสำเร็จแต่ไม่พบไฟล์แคช")
         return downloaded
+
 
 def get_audio_mime_type(file_path: Path) -> str:
     suffix = file_path.suffix.lower()
@@ -279,10 +325,12 @@ def get_audio_mime_type(file_path: Path) -> str:
         return "audio/mpeg"
     return "application/octet-stream"
 
+
 def ensure_thumbnail(video_id: str) -> Path:
     cached_path = THUMB_CACHE_DIR / f"{video_id}.jpg"
     if cached_path.is_file():
         return cached_path
+
     for variant in ("maxresdefault.jpg", "sddefault.jpg", "hqdefault.jpg"):
         thumb_url = f"https://i.ytimg.com/vi/{video_id}/{variant}"
         req = urllib.request.Request(thumb_url, headers={"User-Agent": "Mozilla/5.0"})
@@ -296,11 +344,14 @@ def ensure_thumbnail(video_id: str) -> Path:
                     return cached_path
         except (urllib.error.URLError, TimeoutError):
             continue
+
     raise FileNotFoundError("ไม่พบภาพปกของคลิป YouTube นี้")
+
 
 @app.get("/api/health")
 def api_health():
     return jsonify({"ok": True, "cookies": bool(get_cookies_file())})
+
 
 @app.get("/api/info")
 def api_info():
@@ -308,38 +359,45 @@ def api_info():
     video_id = extract_youtube_video_id(raw_url)
     if not video_id:
         return jsonify({"error": "ลิงก์ YouTube ไม่ถูกต้อง กรุณาวางลิงก์ youtube.com หรือ youtu.be"}), 400
+
     try:
         return jsonify(fetch_youtube_info(video_id))
     except Exception as exc:
         return jsonify({"error": format_ytdlp_error(exc)}), 500
+
 
 @app.get("/api/thumbnail")
 def api_thumbnail():
     video_id = request.args.get("videoId", "")
     if not VIDEO_ID_RE.match(video_id):
         return jsonify({"error": "Invalid videoId"}), 400
+
     try:
         thumb_path = ensure_thumbnail(video_id)
         return send_file(thumb_path, mimetype="image/jpeg", max_age=86400)
     except Exception as exc:
         return jsonify({"error": str(exc)}), 404
 
+
 @app.get("/api/prepare")
 def api_prepare():
     video_id = request.args.get("videoId", "")
     if not VIDEO_ID_RE.match(video_id):
         return jsonify({"error": "Invalid videoId"}), 400
+
     try:
         ensure_cached_audio(video_id)
         return jsonify({"ready": True, "videoId": video_id})
     except Exception as exc:
         return jsonify({"error": format_ytdlp_error(exc)}), 500
 
+
 @app.get("/api/audio")
 def api_audio():
     video_id = request.args.get("videoId", "")
     if not VIDEO_ID_RE.match(video_id):
         return jsonify({"error": "Invalid videoId"}), 400
+
     try:
         audio_path = ensure_cached_audio(video_id)
         mime = get_audio_mime_type(audio_path)
@@ -349,18 +407,40 @@ def api_audio():
     except Exception as exc:
         return jsonify({"error": format_ytdlp_error(exc)}), 500
 
+
 @app.get("/")
 @app.get("/<path:subpath>")
 def serve_frontend(subpath: str = ""):
     if not DIST_DIR.is_dir():
         return Response("dist/ directory not found. Run `bun run build` before deploying.", status=404)
+
+    dist_root = DIST_DIR.resolve()
+
     if subpath:
         candidate = (DIST_DIR / subpath).resolve()
-        if candidate.is_relative_to(DIST_DIR.resolve()) and candidate.is_file():
-            return send_from_directory(DIST_DIR, subpath)
+        if candidate.is_relative_to(dist_root) and candidate.is_file():
+            # ห้ามแคช index.html และไฟล์ Service Worker
+            if subpath in {"index.html", "sw.js", "service-worker.js"}:
+                resp = send_from_directory(DIST_DIR, subpath, max_age=0)
+                resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+                resp.headers["Pragma"] = "no-cache"
+                resp.headers["Expires"] = "0"
+                return resp
+            # ไฟล์ใน assets/ มี hash ต่อท้ายชื่อไฟล์อยู่แล้ว สามารถแคชได้ยาว
+            max_age = 31536000 if subpath.startswith("assets/") else 3600
+            return send_from_directory(DIST_DIR, subpath, max_age=max_age)
+
+        # ถ้าเรียกไฟล์ที่มีนามสกุล (เช่น .js, .css, .png) แล้วไม่พบ ให้ตอบ 404 แทนการส่ง index.html
+        if Path(subpath).suffix:
+            return Response("File not found", status=404)
+
     index_file = DIST_DIR / "index.html"
     if index_file.is_file():
-        return send_file(index_file, mimetype="text/html")
+        resp = send_file(index_file, mimetype="text/html", max_age=0)
+        resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+        resp.headers["Pragma"] = "no-cache"
+        resp.headers["Expires"] = "0"
+        return resp
     return Response("index.html not found in dist/", status=404)
 
 if __name__ == "__main__":
