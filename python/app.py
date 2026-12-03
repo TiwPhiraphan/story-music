@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import fcntl
 import os
 import re
+import shutil
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
@@ -17,12 +21,17 @@ DIST_DIR = BASE_DIR / "dist"
 CACHE_ROOT = BASE_DIR / ".cache"
 AUDIO_CACHE_DIR = CACHE_ROOT / "audio"
 THUMB_CACHE_DIR = CACHE_ROOT / "thumbs"
+LOCK_DIR = CACHE_ROOT / "locks"  # เก็บ lock ไว้นอกโฟลเดอร์ audio เพื่อไม่ให้ cleanup ไปแตะ
 
 AUDIO_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 THUMB_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+LOCK_DIR.mkdir(parents=True, exist_ok=True)
 
 CACHE_MAX_AGE_SECONDS = int(os.environ.get("CACHE_MAX_AGE_SECONDS", "7200"))
 CACHE_MAX_BYTES = int(os.environ.get("CACHE_MAX_BYTES", str(300 * 1024 * 1024)))
+# ไฟล์ที่กำลังดาวน์โหลด จะไม่ถูก cleanup ลบจนกว่าจะค้างเกินเวลานี้
+IN_PROGRESS_SUFFIXES = (".part", ".ytdl")
+IN_PROGRESS_GRACE_SECONDS = int(os.environ.get("IN_PROGRESS_GRACE_SECONDS", "3600"))
 VIDEO_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{11}$")
 
 TAG_KEYWORDS = (
@@ -42,17 +51,19 @@ app = Flask(__name__, static_folder=None)
 
 _metadata_cache: dict[str, dict] = {}
 _metadata_lock = threading.Lock()
-_audio_locks_guard = threading.Lock()
-_audio_locks: dict[str, threading.Lock] = {}
 
 
-def get_audio_lock(video_id: str) -> threading.Lock:
-    with _audio_locks_guard:
-        lock = _audio_locks.get(video_id)
-        if lock is None:
-            lock = threading.Lock()
-            _audio_locks[video_id] = lock
-        return lock
+@contextmanager
+def video_file_lock(video_id: str):
+    """Lock ระดับไฟล์ ใช้ได้ข้าม process (LSAPI รันหลาย worker)
+    และข้าม thread ใน process เดียวกันด้วย เพราะ flock ผูกกับ file descriptor"""
+    lock_path = LOCK_DIR / f"{video_id}.lock"
+    with open(lock_path, "w") as lock_file:
+        fcntl.flock(lock_file, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file, fcntl.LOCK_UN)
 
 
 def get_cookies_file() -> str | None:
@@ -146,12 +157,24 @@ def clean_track_metadata(raw_title: str, uploader: str) -> tuple[str, str]:
     return stripped, (clean_channel or "Unknown Artist")
 
 
+def _is_fresh_in_progress(entry: Path, now: float) -> bool:
+    """ไฟล์ .part/.ytdl ที่ยังใหม่อยู่ = มีงานดาวน์โหลดกำลังเขียนอยู่ ห้ามลบ"""
+    if not entry.name.endswith(IN_PROGRESS_SUFFIXES):
+        return False
+    try:
+        return now - entry.stat().st_mtime < IN_PROGRESS_GRACE_SECONDS
+    except OSError:
+        return True
+
+
 def cleanup_cache() -> None:
     now = time.time()
 
     for directory in (AUDIO_CACHE_DIR, THUMB_CACHE_DIR):
         for entry in directory.iterdir():
             if not entry.is_file():
+                continue
+            if _is_fresh_in_progress(entry, now):
                 continue
             try:
                 if now - entry.stat().st_mtime > CACHE_MAX_AGE_SECONDS:
@@ -163,6 +186,8 @@ def cleanup_cache() -> None:
     total_bytes = 0
     for entry in AUDIO_CACHE_DIR.iterdir():
         if not entry.is_file():
+            continue
+        if _is_fresh_in_progress(entry, now):
             continue
         try:
             stat = entry.stat()
@@ -200,7 +225,11 @@ class _SilentYdlLogger:
         app.logger.error("yt-dlp: %s", msg)
 
 
-def build_ydl_base_opts() -> dict:
+@contextmanager
+def ydl_base_opts():
+    """สร้าง options พื้นฐานของ yt-dlp
+    คัดลอก cookies เป็นไฟล์ชั่วคราวต่อ 1 คำขอ เพราะ yt-dlp เขียนทับไฟล์ cookies
+    ตอนรัน ถ้าหลาย process ใช้ไฟล์เดียวกันพร้อมกันอาจพังได้"""
     opts: dict = {
         "quiet": True,
         "no_warnings": True,
@@ -208,10 +237,33 @@ def build_ydl_base_opts() -> dict:
         "logger": _SilentYdlLogger(),
         "noplaylist": True,
     }
+
+    tmp_cookies: str | None = None
     cookies_file = get_cookies_file()
     if cookies_file:
-        opts["cookiefile"] = cookies_file
-    return opts
+        try:
+            fd, tmp_cookies = tempfile.mkstemp(prefix="cookies-", suffix=".txt", dir=str(CACHE_ROOT))
+            os.close(fd)
+            shutil.copyfile(cookies_file, tmp_cookies)
+            opts["cookiefile"] = tmp_cookies
+        except OSError:
+            # คัดลอกไม่ได้ ใช้ไฟล์ต้นฉบับแทน
+            if tmp_cookies:
+                try:
+                    os.unlink(tmp_cookies)
+                except OSError:
+                    pass
+                tmp_cookies = None
+            opts["cookiefile"] = cookies_file
+
+    try:
+        yield opts
+    finally:
+        if tmp_cookies:
+            try:
+                os.unlink(tmp_cookies)
+            except OSError:
+                pass
 
 
 def format_ytdlp_error(exc: Exception) -> str:
@@ -219,6 +271,8 @@ def format_ytdlp_error(exc: Exception) -> str:
     lower = msg.lower()
     if "sign in to confirm" in lower or "not a bot" in lower:
         return "YouTube ตรวจพบบอตจาก IP โฮสต์ กรุณาวางไฟล์ cookies.txt ไว้ในโฟลเดอร์แอปบน DirectAdmin"
+    if "403" in lower and "forbidden" in lower:
+        return "YouTube ปฏิเสธการดาวน์โหลด (403) ลองอัปเดต yt-dlp และ cookies.txt ใหม่"
     return msg or "ดึงข้อมูลจาก YouTube ไม่สำเร็จ"
 
 
@@ -229,10 +283,10 @@ def fetch_youtube_info(video_id: str) -> dict:
             return cached
 
     watch_url = f"https://www.youtube.com/watch?v={video_id}"
-    opts = build_ydl_base_opts()
 
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info_dict = ydl.extract_info(watch_url, download=False)
+    with ydl_base_opts() as opts:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info_dict = ydl.extract_info(watch_url, download=False)
 
     if not info_dict:
         raise RuntimeError("ไม่พบข้อมูลวิดีโอจาก YouTube")
@@ -266,7 +320,7 @@ def find_cached_audio(video_id: str) -> Path | None:
         if (
             entry.is_file()
             and entry.name.startswith(f"{video_id}.")
-            and not entry.name.endswith((".part", ".ytdl"))
+            and not entry.name.endswith(IN_PROGRESS_SUFFIXES)
         ):
             return entry
     return None
@@ -281,31 +335,32 @@ def ensure_cached_audio(video_id: str) -> Path:
             pass
         return existing
 
-    lock = get_audio_lock(video_id)
-    with lock:
+    # lock ข้าม process: ตัวที่มาทีหลังจะรอจนตัวแรกโหลดเสร็จ แล้วใช้ไฟล์ที่ได้เลย
+    with video_file_lock(video_id):
         existing = find_cached_audio(video_id)
         if existing:
             return existing
 
         cleanup_cache()
         watch_url = f"https://www.youtube.com/watch?v={video_id}"
-        opts = build_ydl_base_opts()
-        opts.update(
-            {
-                "format": "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio",
-                "outtmpl": str(AUDIO_CACHE_DIR / "%(id)s.%(ext)s"),
-            }
-        )
 
-        try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                ydl.download([watch_url])
-        except Exception:
-            # ถ้าไฟล์ดาวน์โหลดครบแล้วแต่ error ตอนเขียน log ให้ใช้ไฟล์นั้นต่อได้เลย
-            downloaded = find_cached_audio(video_id)
-            if downloaded:
-                return downloaded
-            raise
+        with ydl_base_opts() as opts:
+            opts.update(
+                {
+                    "format": "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio",
+                    "outtmpl": str(AUDIO_CACHE_DIR / "%(id)s.%(ext)s"),
+                }
+            )
+
+            try:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    ydl.download([watch_url])
+            except Exception:
+                # ถ้าไฟล์ดาวน์โหลดครบแล้วแต่ error ตอนเขียน log ให้ใช้ไฟล์นั้นต่อได้เลย
+                downloaded = find_cached_audio(video_id)
+                if downloaded:
+                    return downloaded
+                raise
 
         downloaded = find_cached_audio(video_id)
         if not downloaded:
@@ -340,9 +395,12 @@ def ensure_thumbnail(video_id: str) -> Path:
                     continue
                 data = resp.read()
                 if len(data) > 2500:
-                    cached_path.write_bytes(data)
+                    # เขียนลงไฟล์ชั่วคราวก่อนแล้วค่อย rename กันไฟล์ครึ่งๆ กลางๆ
+                    tmp_path = cached_path.with_suffix(f".jpg.{os.getpid()}.part")
+                    tmp_path.write_bytes(data)
+                    os.replace(tmp_path, cached_path)
                     return cached_path
-        except (urllib.error.URLError, TimeoutError):
+        except (urllib.error.URLError, TimeoutError, OSError):
             continue
 
     raise FileNotFoundError("ไม่พบภาพปกของคลิป YouTube นี้")
@@ -442,6 +500,7 @@ def serve_frontend(subpath: str = ""):
         resp.headers["Expires"] = "0"
         return resp
     return Response("index.html not found in dist/", status=404)
+
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", "3001"))
