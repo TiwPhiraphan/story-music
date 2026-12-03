@@ -8,7 +8,6 @@ import sys
 import time
 from pathlib import Path
 
-
 class ReusableFTP_TLS(ftplib.FTP_TLS):
     """Explicit FTPS client that reuses the TLS session on data channels (required by Pure-FTPd/ProFTPD)."""
 
